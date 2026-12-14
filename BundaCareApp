@@ -1,0 +1,1853 @@
+import tkinter as tk #import library
+from tkinter import ttk, messagebox, filedialog
+from datetime import datetime, timedelta
+import csv
+import os
+import shutil
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__)) # Folder tempat file Python ini berada
+
+def hapus_background_putih(gambar, ambang=232): #Menghapus latar putih yang menyentuh tepi gambar, menjaga objek utama
+    gambar = gambar.convert("RGBA")
+    lebar, tinggi = gambar.size
+    piksel = gambar.load()
+    from collections import deque
+    antrian = deque()
+    dikunjungi = set()
+
+    def hampir_putih(x, y):
+        r, g, b, a = piksel[x, y]
+        return a > 0 and min(r, g, b) >= ambang and max(r, g, b) - min(r, g, b) <= 32
+
+    for x in range(lebar):
+        if hampir_putih(x, 0): antrian.append((x, 0))
+        if hampir_putih(x, tinggi - 1): antrian.append((x, tinggi - 1))
+    for y in range(tinggi):
+        if hampir_putih(0, y): antrian.append((0, y))
+        if hampir_putih(lebar - 1, y): antrian.append((lebar - 1, y))
+
+    while antrian:
+        x, y = antrian.popleft()
+        if (x, y) in dikunjungi or not hampir_putih(x, y):
+            continue
+        dikunjungi.add((x, y))
+        piksel[x, y] = (255, 255, 255, 0)
+        for nx, ny in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
+            if 0 <= nx < lebar and 0 <= ny < tinggi and (nx, ny) not in dikunjungi:
+                antrian.append((nx, ny))
+    return gambar
+
+def hapus_background_dokter(gambar, ambang=225): #Menghapus seluruh background putih/abu muda
+    gambar = gambar.convert("RGBA")
+    lebar, tinggi = gambar.size
+    piksel = gambar.load()
+    for y in range(tinggi):
+        for x in range(lebar):
+            r, g, b, a = piksel[x, y]
+            if min(r, g, b) >= ambang and (max(r, g, b) - min(r, g, b)) <= 25: # Hapus piksel putih/abu-abu terang sisa kompresi JPEG
+                piksel[x, y] = (255, 255, 255, 0)
+    return gambar
+
+
+try: # Library untuk ekspor Excel (.xlsx)
+    import openpyxl
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
+
+try: # Library Pillow untuk memuat foto (.jpg/.png/.jpeg)
+    from PIL import Image, ImageTk
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+class DateSelector(tk.Frame): # WIDGET PEMILIH TANGGAL, BULAN, TAHUN
+    
+    BULAN_NAMA = (
+        "01 - Januari", "02 - Februari", "03 - Maret", "04 - April",
+        "05 - Mei", "06 - Juni", "07 - Juli", "08 - Agustus",
+        "09 - September", "10 - Oktober", "11 - November", "12 - Desember"
+    )
+
+    def __init__(self, parent, tahun_mulai=2015, tahun_akhir=2030, font_tuple=("Segoe UI", 9), bg="#FFFFFF"):
+        super().__init__(parent, bg=bg)
+        self.font_tuple = font_tuple
+
+        daftar_tgl = [f"{d:02d}" for d in range(1, 32)]
+        daftar_thn = [str(y) for y in range(tahun_mulai, tahun_akhir + 1)]
+
+        self.cb_tgl = ttk.Combobox(self, values=daftar_tgl, width=4, state="readonly", font=font_tuple)
+        self.cb_bln = ttk.Combobox(self, values=self.BULAN_NAMA, width=13, state="readonly", font=font_tuple)
+        self.cb_thn = ttk.Combobox(self, values=daftar_thn, width=6, state="readonly", font=font_tuple)
+
+        self.cb_tgl.pack(side="left", padx=(0, 4), ipady=2)
+        self.cb_bln.pack(side="left", padx=(0, 4), ipady=2)
+        self.cb_thn.pack(side="left", ipady=2)
+
+    def is_empty(self):
+        return not (self.cb_tgl.get() and self.cb_bln.get() and self.cb_thn.get())
+
+    def get_datetime(self): #Mengembalikan objek datetime dari pilihan user, atau raise ValueError jika belum lengkap/tidak valid.
+        if self.is_empty():
+            raise ValueError("Tanggal, bulan, dan tahun belum dipilih lengkap.")
+        hari = int(self.cb_tgl.get())
+        bulan = int(self.cb_bln.get().split(" - ")[0])
+        tahun = int(self.cb_thn.get())
+        return datetime(tahun, bulan, hari)
+
+    def get_str(self): #Mengembalikan string tanggal berformat DD-MM-YYYY.
+        dt = self.get_datetime()
+        return dt.strftime("%d-%m-%Y")
+
+    def set_from_str(self, tgl_str): #Mengisi dropdown dari string DD-MM-YYYY jika tersedia.
+        try:
+            dt = datetime.strptime(tgl_str, "%d-%m-%Y")
+            self.cb_tgl.set(f"{dt.day:02d}")
+            self.cb_bln.set(self.BULAN_NAMA[dt.month - 1])
+            self.cb_thn.set(str(dt.year))
+        except Exception:
+            pass
+
+class DataKehamilan: #Class untuk menyimpan dan mengolah data profil, skrining, artikel, dan rekam medis.
+
+    DAFTAR_TOPIK = (
+        "Tips Sehat Keluarga", "Anak-Anak", "Finansial",
+        "Kesehatan Anak", "MPASI & Nutrisi", "Menyusui",
+        "Merencanakan Kehamilan", "Seputar Bayi", "Seputar Balita",
+        "Seputar Bunda", "Seputar Kehamilan"
+    )
+
+    BANK_ARTIKEL = {
+        "Tips Sehat Keluarga": [
+            (
+                "Membangun Pola Tidur Sehat untuk Ibu Hamil & Keluarga",
+                "Tidur berkualitas membantu menjaga daya tahan tubuh serta menstabilkan hormon kehamilan.",
+                "Kualitas tidur yang baik sangat memengaruhi kesehatan ibu hamil maupun anggota keluarga lainnya. Selama masa kehamilan, perubahan hormon progesteron sering membuat Bunda mudah lelah di siang hari namun sulit terlelap di malam hari.\n\n"
+                "Tips Praktis Tidur Nyenyak:\n"
+                "1. Tetapkan jam tidur dan bangun yang konsisten setiap hari.\n"
+                "2. Matikan layar ponsel atau televisi minimal 45 menit sebelum tidur agar produksi hormon melatonin tidak terganggu.\n"
+                "3. Gunakan posisi tidur miring ke kiri dengan bantal penyangga di antara kedua lutut untuk melancarkan aliran darah ke plasenta.\n"
+                "4. Hindari minum air terlalu banyak tepat sebelum tidur agar tidak sering terbangun untuk buang air kecil."
+            )
+        ],
+        "Anak-Anak": [
+            (
+                "Menyiapkan Kakak Menyambut Kehadiran Adik Baru",
+                "Pendekatan lembut sejak masa kehamilan membantu mencegah kecemburuan (sibling rivalry).",
+                "Kehadiran anggota keluarga baru adalah perubahan besar bagi anak pertama. Tanpa persiapan emosional, kakak bisa merasa perhatian orang tua terbagi.\n\n"
+                "Langkah-Langkah yang Bisa Bunda Lakukan:\n"
+                "1. Ajak kakak menyentuh perut Bunda dan merasakan gerakan tendangan adik sejak trimester kedua.\n"
+                "2. Libatkan kakak dalam memilih baju bayi atau menata perlengkapan kamar adik.\n"
+                "3. Bacakan buku cerita bertema menjadi kakak yang penyayang.\n"
+                "4. Tetap luangkan waktu khusus berdua (15-20 menit setiap hari) hanya untuk kakak meski adik sudah lahir."
+            )
+        ],
+        "Finansial": [
+            (
+                "Pos Anggaran Wajib Jelang Persalinan & Perlengkapan Bayi",
+                "Perencanaan keuangan sejak trimester awal membuat persiapan melahirkan jauh lebih tenang.",
+                "Mempersiapkan dana persalinan sejak dini membantu keluarga terhindar dari pengeluaran mendadak yang membebani.\n\n"
+                "Pembagian Pos Anggaran Ideal:\n"
+                "1. Dana Biaya Persalinan & Tindakan Medis: Siapkan dana cadangan untuk persalinan normal maupun operasi Caesar (SC) apabila dibutuhkan secara medis.\n"
+                "2. Biaya Kontrol Rutin & Vitamin: Alokasikan anggaran bulanan untuk pemeriksaan USG, tes laboratorium, dan suplemen prenatal.\n"
+                "3. Perlengkapan Bayi Esensial: Dahulukan barang pokok seperti popok, baju harian, bedong, perlak, dan bak mandi bayi sebelum membeli barang pelengkap."
+            )
+        ],
+        "Kesehatan Anak": [
+            (
+                "Jadwal Imunisasi Dasar Lengkap Bayi Baru Lahir",
+                "Memahami fungsi dan waktu pemberian vaksin wajib untuk perlindungan optimal si kecil.",
+                "Imunisasi dasar lengkap bertujuan membentuk kekebalan tubuh bayi terhadap berbagai penyakit infeksi berbahaya.\n\n"
+                "Urutan Imunisasi Penting:\n"
+                "• Usia < 24 Jam: Hepatitis B (HB-0) untuk mencegah penularan virus Hepatitis B.\n"
+                "• Usia 1 Bulan: BCG (mencegah Tuberkulosis berat) dan Polio tetes 1.\n"
+                "• Usia 2, 3, dan 4 Bulan: DPT-HB-Hib dan Polio untuk mencegah difteri, pertusis, tetanus, serta radang selaput otak.\n"
+                "• Usia 9 Bulan: Vaksin Campak-Rubella (MR)."
+            )
+        ],
+        "MPASI & Nutrisi": [
+            (
+                "Panduan Nutrisi Makro dan Mikro Selama Trimester 1–3",
+                "Kebutuhan gizi ibu hamil meningkat secara bertahap sesuai fase pertumbuhan organ janin.",
+                "Janin memperoleh seluruh zat gizi dari tubuh Bunda melalui plasenta. Oleh karena itu, kualitas nutrisi jauh lebih penting daripada sekadar makan dalam porsi ganda.\n\n"
+                "Fokus Nutrisi Tiap Trimester:\n"
+                "• Trimester 1: Fokus pada Asam Folat (600 mcg/hari) untuk pembentukan tabung saraf otak, serta Vitamin B6 untuk meredakan mual.\n"
+                "• Trimester 2: Tingkatkan asupan Kalsium (1000 mg/hari) dan Vitamin D untuk pembentukan tulang dan gigi janin.\n"
+                "• Trimester 3: Perbanyak Zat Besi untuk mencegah anemia jelang persalinan serta DHA untuk perkembangan pesat otak janin."
+            )
+        ],
+        "Menyusui": [
+            (
+                "Teknik Perlekatan (Latch-On) yang Benar Agar Menyusui Nyaman",
+                "Perlekatan yang tepat memastikan bayi kenyang dan mencegah puting Bunda lecet.",
+                "Keberhasilan ASI eksklusif sangat ditentukan oleh posisi menyusui dan perlekatan mulut bayi pada payudara sejak hari pertama kelahiran.\n\n"
+                "Tanda Perlekatan Sudah Benar (C-A-L-M):\n"
+                "1. Chin (Dagu): Dagu bayi menempel rapat pada payudara Bunda.\n"
+                "2. Areola: Sebagian besar bagian hitam (areola) bawah masuk ke dalam mulut bayi, bukan hanya ujung puting.\n"
+                "3. Lips (Bibir): Bibir bawah bayi terlipat keluar (dower), tidak terlipat ke dalam.\n"
+                "4. Mouth (Mulut): Mulut bayi terbuka lebar dan terdengar suara menelan yang tenang."
+            )
+        ],
+        "Merencanakan Kehamilan": [
+            (
+                "Skrining Kesehatan Pra-Konsepsi Sebelum Program Hamil",
+                "Pemeriksaan kesehatan sebelum hamil meminimalkan risiko komplikasi pada ibu dan janin.",
+                "Mempersiapkan kehamilan idealnya dimulai 3 bulan sebelum pembuahan terjadi.\n\n"
+                "Pemeriksaan yang Dianjurkan:\n"
+                "• Cek darah lengkap untuk mendeteksi anemia atau talasemia.\n"
+                "• Pemeriksaan Golongan Darah pasangan.\n"
+                "• Skrining TORCH dan vaksinasi TT (Tetanus Toksoid).\n"
+                "• Mulai mengonsumsi suplemen asam folat 400 mcg setiap hari."
+            )
+        ],
+        "Seputar Bayi": [
+            (
+                "Mengenal Arti Tangisan Bayi Baru Lahir",
+                "Tangisan adalah bahasa komunikasi utama bayi untuk menyampaikan kebutuhannya.",
+                "Bayi baru lahir belum bisa berbicara, sehingga menangis adalah cara mereka memberi sinyal kepada Bunda.\n\n"
+                "Jenis Tangisan yang Umum:\n"
+                "• Tangisan berirama pendek dengan gerakan mencari puting (rooting): Bayi merasa lapar.\n"
+                "• Tangisan merengek disertai menguap atau mengucek mata: Bayi mengantuk atau kelelahan.\n"
+                "• Tangisan melengking tiba-tiba: Popok basah, kegerahan, atau perut kembung (kolik)."
+            )
+        ],
+        "Seputar Balita": [
+            (
+                "Stimulasi Motorik Kasar & Halus untuk Balita Aktif",
+                "Bermain aktif membantu mengoptimalkan perkembangan otak dan koordinasi otot balita.",
+                "Masa balita adalah periode emas perkembangan saraf motorik.\n\n"
+                "Ide Permainan Edukatif di Rumah:\n"
+                "• Motorik Halus: Meronce manik-manik besar, mewarnai dengan krayon, menyusun balok kayu, dan memindahkan kacang dengan sendok.\n"
+                "• Motorik Kasar: Berjalan di atas garis lurus, melompat ringan, menendang bola plastik, dan bermain petak umpet."
+            )
+        ],
+        "Seputar Bunda": [
+            (
+                "Mengatasi Nyeri Punggung dan Kram Kaki Saat Hamil Besar",
+                "Perubahan titik tumpu tubuh saat perut membesar sering memicu pegal di area pinggang.",
+                "Seiring bertambahnya berat rahim, pusat gravitasi tubuh Bunda bergeser ke depan sehingga otot punggung bawah bekerja lebih keras.\n\n"
+                "Cara Meredakan Secara Alami:\n"
+                "1. Hindari berdiri terlalu lama dalam satu posisi.\n"
+                "2. Gunakan alas kaki datar yang empuk dan menopang telapak kaki.\n"
+                "3. Lakukan peregangan panggul ringan (cat-cow stretch) selama 5–10 menit setiap pagi.\n"
+                "4. Kompres hangat area punggung bawah dan perbanyak asupan magnesium serta kalsium untuk mencegah kram betis."
+            )
+        ],
+        "Seputar Kehamilan": [
+            (
+                "Tanda-Tanda Bahaya Kehamilan yang Harus Segera Diperiksakan",
+                "Kenali gejala dini komplikasi kehamilan agar segera mendapatkan penanganan medis.",
+                "Sebagian besar kehamilan berjalan lancar, namun Bunda tetap perlu mengenali tanda bahaya berikut:\n\n"
+                "1. Perdarahan atau keluarnya cairan ketuban dari jalan lahir sebelum waktunya.\n"
+                "2. Sakit kepala hebat yang tidak hilang setelah istirahat, disertai pandangan kabur atau berkunang-kunang (tanda waspada Preeklamsia).\n"
+                "3. Pembengkakan mendadak pada wajah, jari tangan, dan kelopak mata.\n"
+                "4. Gerakan janin berkurang drastis (kurang dari 10 gerakan dalam 2 jam).\n"
+                "5. Demam tinggi di atas 38°C atau nyeri perut bagian bawah yang hebat."
+            )
+        ]
+    }
+
+    PERKEMBANGAN_JANIN = {
+        (1, 8): {
+            "kode_buah": "raspberry",
+            "buah": "Buah Raspberry",
+            "ukuran": "± 1.6 cm | Berat ± 1 gram",
+            "tahap": "Tabung saraf, jantung mulai berdetak, dan bakal lengan serta kaki mulai terbentuk.",
+            "nutrisi": "Asam folat tinggi (bayam, brokoli, alpukat), vitamin B6 untuk mengurangi mual, serta air putih minimal 2.5 liter/hari.",
+            "aktivitas": "Istirahat cukup, jalan santai pagi 15 menit, hindari mengangkat beban berat."
+        },
+        (9, 13): {
+            "kode_buah": "jeruk_nipis",
+            "buah": "Buah Jeruk Nipis",
+            "ukuran": "± 7.4 cm | Berat ± 23 gram",
+            "tahap": "Organ vital sudah terbentuk, jari-jari mulai terpisah, dan janin mulai bergerak halus.",
+            "nutrisi": "Protein hewani & nabati (telur, ikan matang, tahu/tempe), zat besi, dan kalsium.",
+            "aktivitas": "Senam peregangan ringan, latihan pernapasan, dan hindari stres berlebih."
+        },
+        (14, 17): {
+            "kode_buah": "alpukat",
+            "buah": "Buah Alpukat",
+            "ukuran": "± 13 cm | Berat ± 140 gram",
+            "tahap": "Janin mulai bisa mengisap jempol, tulang mengeras, dan pendengaran mulai berkembang.",
+            "nutrisi": "Omega-3 (ikan salmon/kembung), kalsium (susu ibu hamil, keju pasteurisasi), dan serat.",
+            "aktivitas": "Prenatal yoga trimester 2, jalan kaki santai 20-30 menit, mulai ajak janin berbicara."
+        },
+        (18, 22): {
+            "kode_buah": "mangga",
+            "buah": "Buah Mangga",
+            "ukuran": "± 25 cm | Berat ± 350 gram",
+            "tahap": "Gerakan janin (tendangan) mulai terasa jelas oleh Bunda, alis dan rambut halus tumbuh.",
+            "nutrisi": "Zat besi & Vitamin C untuk mencegah anemia (daging merah, hati ayam, jeruk).",
+            "aktivitas": "Berenang santai, senam kegel untuk melatih otot panggul, pantau gerakan janin."
+        },
+        (23, 27): {
+            "kode_buah": "jagung",
+            "buah": "Jagung Manis",
+            "ukuran": "± 35 cm | Berat ± 875 gram",
+            "tahap": "Paru-paru mulai memproduksi surfaktan, mata mulai bisa membuka, respons terhadap suara.",
+            "nutrisi": "Karbohidrat kompleks (oatmeal, nasi merah), magnesium, dan camilan sehat kaya protein.",
+            "aktivitas": "Latihan posisi tidur miring ke kiri, pijat ringan kaki jika pegal, yoga hamil."
+        },
+        (28, 32): {
+            "kode_buah": "pepaya",
+            "buah": "Buah Pepaya",
+            "ukuran": "± 42 cm | Berat ± 1.7 kg",
+            "tahap": "Otak berkembang sangat pesat, sistem saraf pusat mengatur suhu tubuh, lemak tubuh bertambah.",
+            "nutrisi": "Kolin (kuning telur), DHA, kalsium tinggi, serta kurangi makanan tinggi garam/gula.",
+            "aktivitas": "Rutin hitung tendangan janin (Kick Counter), senam hamil persiapan persalinan."
+        },
+        (33, 42): {
+            "kode_buah": "semangka",
+            "buah": "Buah Semangka",
+            "ukuran": "± 48-51 cm | Berat ± 2.8 - 3.5 kg",
+            "tahap": "Organ paru-paru sudah matang sempurna, posisi kepala mulai turun ke panggul siap lahir.",
+            "nutrisi": "Kurma, makanan bergizi seimbang porsi kecil tapi sering, dan hidrasi optimal.",
+            "aktivitas": "Jalan santai sore, latihan teknik mengejan & pernapasan, siapkan tas persalinan."
+        }
+    }
+
+    def __init__(self):
+        self.nama_ibu = ""
+        self.hpl = ""
+        self.usia_minggu = 16
+        self.punya_anak_sebelumnya = False
+        self.tgl_anak_terakhir = "-"
+        self.topik_favorit = []
+
+        self.hasil_skrining_terakhir = {}
+        self.kick_count_hari_ini = 0
+        self.riwayat_medis = []
+        self.custom_foto_buah = {}
+        self.file_db = os.path.join(APP_DIR, "rekam_medis_bunda.csv")
+        self.muat_riwayat_dari_file()
+
+    def hitung_hpl_dari_hpht(self, hpht_dt):
+        hpl_dt = hpht_dt + timedelta(days=280)
+        selisih_hari = (datetime.now() - hpht_dt).days
+        minggu = max(1, min(42, selisih_hari // 7))
+        self.hpl = hpl_dt.strftime("%d-%m-%Y")
+        self.usia_minggu = minggu
+        return self.hpl, self.usia_minggu
+
+    def hitung_usia_dari_hpl(self, hpl_dt):
+        hpht_perkiraan = hpl_dt - timedelta(days=280)
+        selisih_hari = (datetime.now() - hpht_perkiraan).days
+        minggu = max(1, min(42, selisih_hari // 7))
+        self.hpl = hpl_dt.strftime("%d-%m-%Y")
+        self.usia_minggu = minggu
+        return self.usia_minggu
+
+    def analisis_bmi(self, tinggi_cm, berat_kg):
+        tinggi_m = tinggi_cm / 100.0
+        bmi = berat_kg / (tinggi_m ** 2)
+        bb_ideal_dasar = 21.5 * (tinggi_m ** 2)
+
+        if bmi < 18.5:
+            kategori = "Kurus (Underweight)"
+            rekom_naik = "12.5 – 18 kg selama kehamilan"
+        elif 18.5 <= bmi < 25.0:
+            kategori = "Normal (Ideal)"
+            rekom_naik = "11.5 – 16 kg selama kehamilan"
+        elif 25.0 <= bmi < 30.0:
+            kategori = "Berlebih (Overweight)"
+            rekom_naik = "7 – 11.5 kg selama kehamilan"
+        else:
+            kategori = "Obesitas"
+            rekom_naik = "5 – 9 kg selama kehamilan"
+
+        rekom_teks = f"BB Pra-Hamil Ideal: ±{bb_ideal_dasar:.1f} kg | Target Kenaikan: {rekom_naik}"
+        return round(bmi, 1), kategori, rekom_teks
+
+    def analisis_risiko(self, data_input):
+        skor_risiko = 0
+        catatan_risiko = []
+
+        gejala = data_input.get("gejala", [])
+        if gejala:
+            skor_risiko += len(gejala) * 3
+            catatan_risiko.append(f"Terdapat {len(gejala)} tanda bahaya: {', '.join(gejala)}.")
+
+        sistol = data_input.get("sistol", 110)
+        diastol = data_input.get("diastol", 70)
+        if sistol >= 140 or diastol >= 90:
+            skor_risiko += 3
+            catatan_risiko.append(f"Tekanan darah tinggi ({sistol}/{diastol} mmHg) -> Waspada Preeklamsia.")
+        elif sistol < 90 or diastol < 60:
+            skor_risiko += 1
+            catatan_risiko.append(f"Tekanan darah rendah ({sistol}/{diastol} mmHg) -> Perbanyak cairan & istirahat.")
+
+        if data_input.get("keguguran", 0) >= 2:
+            skor_risiko += 2
+            catatan_risiko.append("Riwayat keguguran berulang (>=2x) -> Perlu pengawasan dokter spesialis ObGyn.")
+        if data_input.get("jenis_hamil") != "Tunggal":
+            skor_risiko += 1
+            catatan_risiko.append("Kehamilan kembar membutuhkan asupan nutrisi dan jadwal kontrol lebih rutin.")
+
+        if skor_risiko >= 3 or len(gejala) >= 1:
+            status = "RISIKO TINGGI (Segera Konsultasi Dokter)"
+            warna = "#B71C1C"
+            saran = "Segera periksakan diri ke Dokter Spesialis Kandungan (Sp.OG) atau faskes terdekat untuk penanganan lanjut."
+        elif skor_risiko in (1, 2):
+            status = "WASPADA / PERLU PEMANTAUAN"
+            warna = "#E65100"
+            saran = "Pantau kondisi harian Bunda secara ketat, perbanyak istirahat, dan sampaikan keluhan saat jadwal kontrol."
+        else:
+            status = "KEHAMILAN SEHAT (RISIKO RENDAH)"
+            warna = "#1B5E20"
+            saran = "Pertahankan pola makan bergizi seimbang, konsumsi vitamin prenatal rutin, dan olahraga ringan."
+
+        if not catatan_risiko:
+            catatan_risiko.append("Tidak ditemukan tanda bahaya maupun kelainan tekanan darah saat ini.")
+
+        return status, warna, catatan_risiko, saran
+
+    def get_info_janin(self):
+        for (min_w, max_w), info in self.PERKEMBANGAN_JANIN.items():
+            if min_w <= self.usia_minggu <= max_w:
+                return info
+        return self.PERKEMBANGAN_JANIN[(14, 17)]
+
+    def tambah_riwayat(self, record_dict):
+        self.riwayat_medis.append(record_dict)
+        self.simpan_riwayat_ke_file()
+
+    def simpan_riwayat_ke_file(self):
+        if not self.riwayat_medis:
+            return
+        fieldnames = [
+            "Tanggal", "Nama Ibu", "Usia (Minggu)", "BB (kg)", "BMI",
+            "Tensi", "Gol. Darah", "G-P-A", "Jenis Hamil",
+            "Keluhan", "Status Risiko", "Imunisasi TT", "Kontrol Berikutnya", "Kick Count"
+        ]
+        try:
+            with open(self.file_db, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for row in self.riwayat_medis:
+                    writer.writerow(row)
+        except Exception as e:
+            print("Gagal menyimpan file:", e)
+
+    def muat_riwayat_dari_file(self):
+        if not os.path.exists(self.file_db):
+            return
+        try:
+            with open(self.file_db, mode="r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                self.riwayat_medis = list(reader)
+        except Exception:
+            self.riwayat_medis = []
+
+class BundaCareApp:
+    BG_MAIN = "#FFEAF1"
+    BG_SIDEBAR = "#FFD1E1"
+    BG_CARD = "#FFFFFF"
+    PINK_PRIMARY = "#D81B60"
+    PINK_DARK = "#880E4F"
+    PINK_HOVER = "#AD1457"
+    PINK_ACCENT = "#FCE4EC"
+    BORDER_PINK = "#F48FB1"
+    TEXT_DARK = "#3B0D1D"
+    TEXT_MUTED = "#6D3B4E"
+
+    FONT_FAMILY = "Poppins"
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("BundaCare 🌸")
+        self.root.geometry("1280x760")
+        self.root.minsize(1100, 680)
+        self.root.configure(bg=self.BG_MAIN)
+
+        available_fonts = tk.font.families() if hasattr(tk, "font") else []
+        if "Poppins" not in available_fonts:
+            self.FONT_FAMILY = "Segoe UI"
+
+        self.data = DataKehamilan()
+        self.sidebar_terbuka = True
+        self.foto_buah_ref = None
+        self.logo_ref = None
+
+        self.cache_foto_artikel = {} #CACHE FOTO ARTIKEL & FOTO DOKTER
+        self.cache_foto_dokter = {}
+        self.MAP_FOTO_ARTIKEL = {
+            "Tips Sehat Keluarga": "tips_sehat_keluarga",
+            "Anak-Anak": "anak",
+            "Finansial": "finansial",
+            "Kesehatan Anak": "kesehatan_anak",
+            "MPASI & Nutrisi": "mpasi_nutrisi",
+            "Menyusui": "menyusui",
+            "Merencanakan Kehamilan": "merencanakan_kehamilan",
+            "Seputar Bayi": "bayi",
+            "Seputar Balita": "balita",
+            "Seputar Bunda": "bunda",
+            "Seputar Kehamilan": "kehamilan",
+        }
+
+        self.setup_ttk_style()
+
+        self.main_container = tk.Frame(self.root, bg=self.BG_MAIN)
+        self.main_container.pack(fill="both", expand=True)
+
+        self.tampilkan_halaman_onboarding()
+
+    def f(self, size, weight="normal"):
+        return (self.FONT_FAMILY, size, weight) if weight != "normal" else (self.FONT_FAMILY, size)
+
+    
+    def muat_foto_dokter(self, nama_file, ukuran=(135, 135)):
+        """Memuat foto dokter tanpa kompresi ganda agar tajam (tidak blur),
+        menghapus background putih hingga bersih, lalu menyimpan di cache."""
+        kunci_cache = (nama_file, ukuran)
+        if kunci_cache in self.cache_foto_dokter:
+            return self.cache_foto_dokter[kunci_cache]
+
+        if not HAS_PIL:
+            return None
+
+        resample_tajam = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            path_foto = os.path.join(APP_DIR, f"{nama_file}{ext}")
+            if os.path.exists(path_foto):
+                try:
+                    with Image.open(path_foto) as raw_img:
+                        img = raw_img.convert("RGBA")
+
+                    img = hapus_background_dokter(img, ambang=225)  #menghapus background putih secara menyeluruh
+                    bbox = img.getbbox()  #memotoong ruang kosong transparan di sekeliling dokter agar proporsinya maksimal
+                    
+                    if bbox:
+                        img = img.crop(bbox)
+
+                    img.thumbnail(ukuran, resample_tajam) # Resize satu kali saja dengan filter LANCZOS kualitas tinggi
+
+                    foto_tk = ImageTk.PhotoImage(img)
+                    self.cache_foto_dokter[kunci_cache] = foto_tk
+                    return foto_tk
+                except Exception as e:
+                    print(f"Gagal memuat foto dokter ({nama_file}): {e}")
+        return None
+
+    def setup_ttk_style(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+
+        style.configure(
+            "TCombobox",
+            fieldbackground=self.PINK_ACCENT,
+            background=self.BG_SIDEBAR,
+            foreground=self.TEXT_DARK,
+            arrowcolor=self.PINK_PRIMARY,
+            bordercolor=self.BORDER_PINK,
+            lightcolor=self.PINK_ACCENT,
+            darkcolor=self.BORDER_PINK,
+            padding=4
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", self.PINK_ACCENT)],
+            background=[("active", self.PINK_PRIMARY), ("pressed", self.PINK_DARK)],
+            arrowcolor=[("active", "white"), ("pressed", "white")],
+            bordercolor=[("focus", self.PINK_PRIMARY)],
+            selectbackground=[("readonly", self.PINK_ACCENT)],
+            selectforeground=[("readonly", self.TEXT_DARK)]
+        )
+
+        style.configure(
+            "TSpinbox",
+            fieldbackground=self.PINK_ACCENT,
+            background=self.BG_SIDEBAR,
+            foreground=self.TEXT_DARK,
+            arrowcolor=self.PINK_PRIMARY,
+            bordercolor=self.BORDER_PINK,
+            lightcolor=self.PINK_ACCENT,
+            darkcolor=self.BORDER_PINK,
+            padding=4
+        )
+        style.map(
+            "TSpinbox",
+            background=[("active", self.PINK_PRIMARY), ("pressed", self.PINK_DARK)],
+            arrowcolor=[("active", "white"), ("pressed", "white")],
+            bordercolor=[("focus", self.PINK_PRIMARY)]
+        )
+
+        self.root.option_add("*TCombobox*Listbox.background", "#FFFFFF")
+        self.root.option_add("*TCombobox*Listbox.foreground", self.TEXT_DARK)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", self.PINK_PRIMARY)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        self.root.option_add("*TCombobox*Listbox.font", self.f(9))
+
+        style.configure(
+            "Pink.Treeview",
+            background="#FFFFFF",
+            foreground=self.TEXT_DARK,
+            rowheight=32,
+            fieldbackground="#FFFFFF",
+            font=self.f(9)
+        )
+        style.configure(
+            "Pink.Treeview.Heading",
+            background=self.PINK_PRIMARY,
+            foreground="white",
+            font=self.f(9, "bold")
+        )
+        style.map("Pink.Treeview", background=[("selected", "#F48FB1")])
+
+    def clear_container(self, container):
+        for widget in container.winfo_children():
+            widget.destroy()
+
+    def tampilkan_halaman_onboarding(self): # HALAMAN ONBOARDING / EDIT PROFIL AWAL
+        self.clear_container(self.main_container)
+
+        header = tk.Frame(self.main_container, bg=self.PINK_PRIMARY, height=74)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        tk.Label(
+            header,
+            text="🌸 Selamat Datang di BundaCare — Sahabat Digital Kehamilan Bunda 🌸",
+            font=self.f(16, "bold"),
+            bg=self.PINK_PRIMARY,
+            fg="white"
+        ).pack(pady=18)
+
+        card = tk.Frame(
+            self.main_container, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=2,
+            padx=35, pady=18
+        )
+        card.place(relx=0.5, rely=0.535, anchor="center", width=1040, height=645)
+
+        welcome_banner = tk.Frame(card, bg=self.BG_CARD)
+        welcome_banner.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+
+        foto_welcome = self.muat_foto_dokter("dokter_selamat_datang", ukuran=(135, 135))
+        if foto_welcome:
+            tk.Label(
+                welcome_banner, image=foto_welcome, bg=self.BG_CARD,
+                borderwidth=0, highlightthickness=0
+            ).pack(side="left", padx=(0, 18))
+
+        welcome_text_box = tk.Frame(welcome_banner, bg=self.BG_CARD)
+        welcome_text_box.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            welcome_text_box,
+            text="Lengkapi Profil Kehamilan Terlebih Dahulu",
+            font=self.f(16, "bold"),
+            bg=self.BG_CARD,
+            fg=self.PINK_DARK
+        ).pack(anchor="w")
+
+        tk.Label(
+            welcome_text_box,
+            text="Halo! Yuk isi data kehamilan di bawah agar dokter dan asisten BundaCare bisa mendampingi dengan tepat.",
+            font=self.f(9),
+            bg=self.BG_CARD,
+            fg=self.TEXT_MUTED
+        ).pack(anchor="w", pady=(3, 0))
+
+        left_frame = tk.Frame(card, bg=self.BG_CARD)
+        left_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 25))
+
+        tk.Label(left_frame, text="1. Nama Lengkap Bunda:", font=self.f(10, "bold"),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w")
+        self.var_nama = tk.StringVar(value=self.data.nama_ibu)
+        tk.Entry(left_frame, textvariable=self.var_nama, font=self.f(11),
+                 bg=self.PINK_ACCENT, fg=self.TEXT_DARK, relief="flat", width=38).pack(anchor="w", pady=(4, 10), ipady=4)
+
+        tk.Label(left_frame, text="2. Perkiraan Lahir (HPL):", font=self.f(10, "bold"),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w")
+        self.var_mode_hpl = tk.StringVar(value="hpht")
+
+        rb_frame1 = tk.Frame(left_frame, bg=self.BG_CARD)
+        rb_frame1.pack(anchor="w", pady=2)
+        tk.Radiobutton(
+            rb_frame1, text="Belum tahu (Hitung dari HPHT)", variable=self.var_mode_hpl,
+            value="hpht", font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_DARK, selectcolor=self.PINK_ACCENT,
+            command=self.toggle_hpl_input
+        ).pack(side="left", padx=(0, 10))
+        tk.Radiobutton(
+            rb_frame1, text="Sudah tahu tanggal HPL", variable=self.var_mode_hpl,
+            value="hpl", font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_DARK, selectcolor=self.PINK_ACCENT,
+            command=self.toggle_hpl_input
+        ).pack(side="left")
+
+        self.lbl_tgl_hpl = tk.Label(
+            left_frame, text="Pilih Tanggal HPHT:",
+            font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_MUTED
+        )
+        self.lbl_tgl_hpl.pack(anchor="w", pady=(3, 2))
+
+        hpl_input_row = tk.Frame(left_frame, bg=self.BG_CARD)
+        hpl_input_row.pack(anchor="w", pady=(2, 5))
+
+        self.date_hpl = DateSelector(hpl_input_row, tahun_mulai=2026, tahun_akhir=2030, font_tuple=self.f(9), bg=self.BG_CARD)
+        self.date_hpl.pack(side="left")
+
+        tk.Button(
+            hpl_input_row, text="Hitung HPL & Usia", font=self.f(9, "bold"),
+            bg=self.PINK_PRIMARY, fg="white", relief="flat", cursor="hand2",
+            command=self.preview_hpl
+        ).pack(side="left", padx=8, ipady=3, ipadx=10)
+
+        self.lbl_hasil_hpl = tk.Label(
+            left_frame, text="Perkiraan HPL: - | Usia Kehamilan: - minggu",
+            font=self.f(9, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK
+        )
+        self.lbl_hasil_hpl.pack(anchor="w", pady=(2, 10))
+
+        tk.Label(left_frame, text="3. Apakah Bunda sudah punya anak sebelumnya?",
+                 font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w")
+        self.var_punya_anak = tk.StringVar(value="belum")
+
+        rb_frame2 = tk.Frame(left_frame, bg=self.BG_CARD)
+        rb_frame2.pack(anchor="w", pady=2)
+        tk.Radiobutton(
+            rb_frame2, text="Belum punya (Kehamilan Pertama)", variable=self.var_punya_anak,
+            value="belum", font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_DARK, selectcolor=self.PINK_ACCENT,
+            command=self.toggle_anak_input
+        ).pack(side="left", padx=(0, 10))
+        tk.Radiobutton(
+            rb_frame2, text="Sudah punya anak", variable=self.var_punya_anak,
+            value="punya", font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_DARK, selectcolor=self.PINK_ACCENT,
+            command=self.toggle_anak_input
+        ).pack(side="left")
+
+        self.frame_anak_terakhir = tk.Frame(left_frame, bg=self.BG_CARD)
+        tk.Label(
+            self.frame_anak_terakhir, text="Pilih Tanggal Lahir Anak Terakhir:",
+            font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_MUTED
+        ).pack(anchor="w", pady=(2, 2))
+        self.date_anak = DateSelector(self.frame_anak_terakhir, tahun_mulai=2005, tahun_akhir=2026, font_tuple=self.f(9), bg=self.BG_CARD)
+        self.date_anak.pack(anchor="w")
+
+        right_frame = tk.Frame(card, bg=self.BG_CARD)
+        right_frame.grid(row=1, column=1, sticky="nsew")
+
+        tk.Label(
+            right_frame, text="4. Pilih Topik Artikel:",
+            font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.TEXT_DARK
+        ).pack(anchor="w")
+        tk.Label(
+            right_frame, text="Artikel yang tampil di menu Artikel akan disesuaikan dengan topik pilihan.",
+            font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_MUTED
+        ).pack(anchor="w", pady=(0, 5))
+
+        topik_grid = tk.Frame(right_frame, bg=self.PINK_ACCENT, padx=12, pady=8)
+        topik_grid.pack(fill="both", expand=True)
+
+        self.topik_vars = {}
+        for idx, topik in enumerate(self.data.DAFTAR_TOPIK):
+            var = tk.BooleanVar(value=(topik in self.data.topik_favorit))
+            self.topik_vars[topik] = var
+            cb = tk.Checkbutton(
+                topik_grid, text=topik, variable=var,
+                bg=self.PINK_ACCENT, fg=self.TEXT_DARK, activebackground=self.PINK_ACCENT,
+                selectcolor="white", font=self.f(9),
+                command=self.update_info_topik
+            )
+            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=8, pady=2)
+
+        jumlah_awal = len(self.data.topik_favorit)
+        self.lbl_info_topik = tk.Label(
+            right_frame, text=f"Terpilih: {jumlah_awal} topik",
+            font=self.f(9, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK
+        )
+        self.lbl_info_topik.pack(anchor="w", pady=(4, 0))
+
+        btn_masuk = tk.Button(
+            card,
+            text="Masuk ke Halaman Utama BundaCare ➔",
+            font=self.f(11, "bold"),
+            bg=self.PINK_PRIMARY,
+            fg="white",
+            activebackground=self.PINK_HOVER,
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            command=self.proses_masuk_aplikasi
+        )
+        btn_masuk.grid(row=2, column=0, columnspan=2, pady=(12, 0), ipadx=25, ipady=7)
+
+    def toggle_hpl_input(self):
+        if self.var_mode_hpl.get() == "hpht":
+            self.lbl_tgl_hpl.config(text="Pilih Tanggal HPHT:")
+        else:
+            self.lbl_tgl_hpl.config(text="Pilih Tanggal HPL Bunda:")
+
+    def toggle_anak_input(self):
+        if self.var_punya_anak.get() == "punya":
+            self.frame_anak_terakhir.pack(anchor="w", pady=(5, 0))
+        else:
+            self.frame_anak_terakhir.pack_forget()
+
+    def preview_hpl(self):
+        try:
+            tgl_dt = self.date_hpl.get_datetime()
+            if self.var_mode_hpl.get() == "hpht":
+                hpl, minggu = self.data.hitung_hpl_dari_hpht(tgl_dt)
+                self.lbl_hasil_hpl.config(text=f"Perkiraan HPL: {hpl} | Usia Kehamilan: {minggu} minggu")
+            else:
+                minggu = self.data.hitung_usia_dari_hpl(tgl_dt)
+                self.lbl_hasil_hpl.config(text=f"Tanggal HPL: {tgl_dt.strftime('%d-%m-%Y')} | Usia Kehamilan: {minggu} minggu")
+        except ValueError as e:
+            messagebox.showerror("Tanggal Tidak Valid", str(e))
+
+    def update_info_topik(self):
+        terpilih = [t for t, v in self.topik_vars.items() if v.get()]
+        self.lbl_info_topik.config(text=f"Terpilih: {len(terpilih)} topik")
+
+    def proses_masuk_aplikasi(self):
+        nama = self.var_nama.get().strip()
+        if not nama:
+            messagebox.showwarning("Data Belum Lengkap", "Silakan isi Nama Bunda terlebih dahulu.")
+            return
+
+        try:
+            tgl_dt = self.date_hpl.get_datetime()
+            if self.var_mode_hpl.get() == "hpht":
+                self.data.hitung_hpl_dari_hpht(tgl_dt)
+            else:
+                self.data.hitung_usia_dari_hpl(tgl_dt)
+        except ValueError as e:
+            messagebox.showerror("Tanggal Belum Valid", f"Periksa pilihan tanggal HPHT/HPL Bunda.\n({e})")
+            return
+
+        if self.var_punya_anak.get() == "punya":
+            try:
+                self.data.punya_anak_sebelumnya = True
+                self.data.tgl_anak_terakhir = self.date_anak.get_str()
+            except ValueError as e:
+                messagebox.showerror("Tanggal Anak Terakhir", f"Periksa pilihan tanggal lahir anak terakhir.\n({e})")
+                return
+        else:
+            self.data.punya_anak_sebelumnya = False
+            self.data.tgl_anak_terakhir = "Belum ada"
+
+        self.data.nama_ibu = nama
+        self.data.topik_favorit = [t for t, v in self.topik_vars.items() if v.get()]
+        if not self.data.topik_favorit:
+            self.data.topik_favorit = ["Seputar Kehamilan"]
+
+        self.tampilkan_dashboard_utama()
+
+    def tampilkan_dashboard_utama(self): #halaman utama
+        self.clear_container(self.main_container)
+        self.sidebar_terbuka = True
+
+        self.sidebar = tk.Frame(self.main_container, bg=self.BG_SIDEBAR, width=270)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        if HAS_PIL:
+            for nama_file_logo in ("logo.jpg", "logo.jpeg", "logo.png"):
+                path_logo = os.path.join(APP_DIR, nama_file_logo)
+                if os.path.exists(path_logo):
+                    try:
+                        img_logo = Image.open(path_logo).convert("RGBA")
+                        img_logo = hapus_background_putih(img_logo)
+                        img_logo.thumbnail((48, 48), Image.LANCZOS)
+                        self.logo_ref = ImageTk.PhotoImage(img_logo)
+                        tk.Label(
+                            self.sidebar,
+                            image=self.logo_ref,
+                            bg=self.BG_SIDEBAR
+                        ).pack(pady=(20, 3))
+                        break
+                    except Exception as e:
+                        print(f"Logo tidak dapat dimuat: {e}")
+
+        tk.Label(
+            self.sidebar, text="BundaCare", font=self.f(20, "bold"),
+            bg=self.BG_SIDEBAR, fg=self.PINK_DARK
+        ).pack(pady=(0, 4))
+        tk.Label(
+            self.sidebar, text="Pendamping Ibu Hamil", font=self.f(9, "italic"),
+            bg=self.BG_SIDEBAR, fg=self.TEXT_DARK
+        ).pack(pady=(0, 18))
+
+        profil_box = tk.Frame(
+            self.sidebar, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=12, pady=12
+        )
+        profil_box.pack(fill="x", padx=15, pady=(0, 18))
+
+        tk.Label(profil_box, text=f"Halo, Bunda {self.data.nama_ibu}!", font=self.f(10, "bold"),
+                 bg=self.BG_CARD, fg=self.PINK_DARK, wraplength=215, justify="left").pack(anchor="w")
+        tk.Label(profil_box, text=f"Usia Hamil: {self.data.usia_minggu} Minggu", font=self.f(9),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w", pady=(4, 0))
+        tk.Label(profil_box, text=f"Perkiraan HPL: {self.data.hpl}", font=self.f(9),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w")
+        tk.Label(profil_box, text=f"Anak Sebelumnya: {self.data.tgl_anak_terakhir}", font=self.f(8),
+                 bg=self.BG_CARD, fg=self.TEXT_MUTED).pack(anchor="w", pady=(2, 0))
+
+        self.nav_buttons = {}
+        menu_items = [
+            ("skrining", "🩺  Skrining & Kontrol"),
+            ("kick_counter", "👣  Kick Counter & Janin"),
+            ("receipt", "🧾  Health Receipt"),
+            ("rekam_medis", "📋  Rekam Medis"),
+            ("artikel", "📰  Artikel")
+        ]
+
+        for key, label in menu_items:
+            btn = tk.Button(
+                self.sidebar, text=label, font=self.f(10, "bold"),
+                bg=self.BG_SIDEBAR, fg=self.TEXT_DARK,
+                activebackground=self.PINK_PRIMARY, activeforeground="white",
+                relief="flat", anchor="w", padx=18, pady=12, cursor="hand2",
+                command=lambda k=key: self.buka_halaman(k)
+            )
+            btn.pack(fill="x", padx=10, pady=3)
+            self.nav_buttons[key] = btn
+
+        tk.Button(
+            self.sidebar, text="⚙ Ubah Profil Awal", font=self.f(9, "bold"),
+            bg="white", fg=self.PINK_DARK, relief="flat", cursor="hand2",
+            command=self.tampilkan_halaman_onboarding
+        ).pack(side="bottom", fill="x", padx=18, pady=18, ipady=6)
+
+        self.right_wrapper = tk.Frame(self.main_container, bg=self.BG_MAIN)
+        self.right_wrapper.pack(side="right", fill="both", expand=True)
+
+        topbar = tk.Frame(self.right_wrapper, bg=self.BG_MAIN)
+        topbar.pack(fill="x", padx=20, pady=(12, 0))
+
+        self.btn_toggle_sidebar = tk.Button(
+            topbar,
+            text="☰ Tutup Menu Dashboard",
+            font=self.f(9, "bold"),
+            bg=self.BG_SIDEBAR,
+            fg=self.PINK_DARK,
+            activebackground=self.PINK_PRIMARY,
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            padx=12,
+            pady=5,
+            command=self.toggle_sidebar
+        )
+        self.btn_toggle_sidebar.pack(side="left")
+
+        self.content_area = tk.Frame(self.right_wrapper, bg=self.BG_MAIN)
+        self.content_area.pack(fill="both", expand=True, padx=20, pady=(8, 15))
+
+        self.buka_halaman("skrining")
+
+    def toggle_sidebar(self):
+        if self.sidebar_terbuka:
+            self.sidebar.pack_forget()
+            self.sidebar_terbuka = False
+            self.btn_toggle_sidebar.config(text="☰ Buka Menu Dashboard")
+        else:
+            self.sidebar.pack(side="left", fill="y", before=self.right_wrapper)
+            self.sidebar_terbuka = True
+            self.btn_toggle_sidebar.config(text="☰ Tutup Menu Dashboard")
+
+    def buka_halaman(self, key):
+        for k, btn in self.nav_buttons.items():
+            if k == key:
+                btn.config(bg=self.PINK_PRIMARY, fg="white")
+            else:
+                btn.config(bg=self.BG_SIDEBAR, fg=self.TEXT_DARK)
+
+        self.clear_container(self.content_area)
+        if key == "skrining":
+            self.render_halaman_skrining()
+        elif key == "kick_counter":
+            self.render_halaman_kick_counter()
+        elif key == "receipt":
+            self.render_halaman_receipt()
+        elif key == "rekam_medis":
+            self.render_halaman_rekam_medis()
+        elif key == "artikel":
+            self.render_halaman_artikel()
+
+    def render_halaman_skrining(self): #HALAMAN 1: SKRINING KESEHATAN
+        tk.Label(
+            self.content_area,
+            text="🩺 Skrining Kesehatan Ibu Hamil & Jadwal Kontrol",
+            font=self.f(16, "bold"), bg=self.BG_MAIN, fg=self.PINK_DARK
+        ).pack(anchor="w", pady=(0, 10))
+
+        scroll_outer = tk.Frame(self.content_area, bg=self.BG_MAIN)
+        scroll_outer.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(scroll_outer, bg=self.BG_MAIN, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_outer, orient="vertical", command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg=self.BG_MAIN)
+
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+
+        canvas_window = canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(canvas_window, width=e.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        def _on_mousewheel(event):
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        form_card = tk.Frame(
+            scrollable_frame, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=25, pady=20
+        )
+        form_card.pack(fill="x", pady=(0, 18))
+
+        for col_idx in range(4):
+            form_card.columnconfigure(col_idx, weight=1)
+
+        tk.Label(
+            form_card, text="Data Pemeriksaan & Riwayat Obstetri",
+            font=self.f(12, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 14))
+
+        tk.Label(form_card, text="Tinggi Badan (cm):", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=1, column=0, sticky="w", pady=6)
+        self.var_tb = tk.StringVar(value="")
+        tk.Entry(
+            form_card, textvariable=self.var_tb, font=self.f(10),
+            bg=self.PINK_ACCENT, fg=self.TEXT_DARK,
+            highlightbackground=self.BORDER_PINK, highlightcolor=self.PINK_PRIMARY,
+            highlightthickness=1, relief="flat", width=18
+        ).grid(row=1, column=1, sticky="w", padx=(5, 20), ipady=3)
+
+        tk.Label(form_card, text="Berat Badan (kg):", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=1, column=2, sticky="w", pady=6)
+        self.var_bb = tk.StringVar(value="")
+        tk.Entry(
+            form_card, textvariable=self.var_bb, font=self.f(10),
+            bg=self.PINK_ACCENT, fg=self.TEXT_DARK,
+            highlightbackground=self.BORDER_PINK, highlightcolor=self.PINK_PRIMARY,
+            highlightthickness=1, relief="flat", width=18
+        ).grid(row=1, column=3, sticky="w", padx=5, ipady=3)
+
+        tk.Label(form_card, text="Tensi (mmHg, cth 120/80):", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=2, column=0, sticky="w", pady=6)
+        self.var_tensi = tk.StringVar(value="")
+        tk.Entry(
+            form_card, textvariable=self.var_tensi, font=self.f(10),
+            bg=self.PINK_ACCENT, fg=self.TEXT_DARK,
+            highlightbackground=self.BORDER_PINK, highlightcolor=self.PINK_PRIMARY,
+            highlightthickness=1, relief="flat", width=18
+        ).grid(row=2, column=1, sticky="w", padx=(5, 20), ipady=3)
+
+        tk.Label(form_card, text="Gol. Darah Ibu:", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=2, column=2, sticky="w", pady=6)
+        self.var_goldar = ttk.Combobox(form_card, values=["A", "B", "AB", "O"], width=16, state="readonly", font=self.f(10))
+        self.var_goldar.grid(row=2, column=3, sticky="w", padx=5, ipady=2)
+
+        tk.Label(form_card, text="Jenis Kehamilan:", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=3, column=0, sticky="w", pady=6)
+        self.var_jenis_hamil = ttk.Combobox(form_card, values=["Tunggal", "Kembar 2 (Gemelli)", "Kembar >=3"], width=18, state="readonly", font=self.f(10))
+        self.var_jenis_hamil.grid(row=3, column=1, sticky="w", padx=(5, 20), ipady=2)
+
+        tk.Label(form_card, text="Kehamilan Ke- (G):", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=3, column=2, sticky="w", pady=6)
+        self.var_gravida = ttk.Spinbox(form_card, from_=1, to=15, width=16, font=self.f(10))
+        self.var_gravida.grid(row=3, column=3, sticky="w", padx=5, ipady=2)
+
+        tk.Label(form_card, text="Persalinan Sebelumnya (P):", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=4, column=0, sticky="w", pady=6)
+        self.var_para = ttk.Spinbox(form_card, from_=0, to=15, width=16, font=self.f(10))
+        self.var_para.grid(row=4, column=1, sticky="w", padx=(5, 20), ipady=2)
+
+        tk.Label(form_card, text="Riwayat Keguguran (A):", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=4, column=2, sticky="w", pady=6)
+        self.var_abortus = ttk.Spinbox(form_card, from_=0, to=10, width=16, font=self.f(10))
+        self.var_abortus.grid(row=4, column=3, sticky="w", padx=5, ipady=2)
+
+        tk.Label(
+            form_card, text="Keluhan / Gejala yang Dirasakan (Centang jika ada):",
+            font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK
+        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(16, 6))
+
+        daftar_gejala = [
+            "Pusing hebat & pandangan kabur",
+            "Keluar darah / cairan dari jalan lahir",
+            "Bengkak pada wajah, tangan, atau kaki",
+            "Demam tinggi / nyeri perut hebat"
+        ]
+        self.gejala_vars = {}
+        for idx, g in enumerate(daftar_gejala):
+            v = tk.BooleanVar(value=False)
+            self.gejala_vars[g] = v
+            cb = tk.Checkbutton(
+                form_card, text=g, variable=v, bg=self.BG_CARD, fg=self.TEXT_DARK,
+                selectcolor=self.PINK_ACCENT, font=self.f(9)
+            )
+            cb.grid(row=6 + (idx // 2), column=(idx % 2) * 2, columnspan=2, sticky="w", pady=3)
+
+        sep = ttk.Separator(form_card, orient="horizontal")
+        sep.grid(row=8, column=0, columnspan=4, sticky="ew", pady=14)
+
+        tk.Label(
+            form_card, text="📅 Pengingat Jadwal Kontrol & Imunisasi TT",
+            font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK
+        ).grid(row=9, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+        tk.Label(form_card, text="Kontrol Terakhir:", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=10, column=0, sticky="w", pady=6)
+        self.date_kontrol_lalu = DateSelector(form_card, tahun_mulai=2026, tahun_akhir=2028, font_tuple=self.f(9), bg=self.BG_CARD)
+        self.date_kontrol_lalu.grid(row=10, column=1, sticky="w", padx=(5, 20))
+
+        tk.Label(form_card, text="Status Imunisasi TT:", font=self.f(10), bg=self.BG_CARD, fg=self.TEXT_DARK).grid(row=10, column=2, sticky="w", pady=6)
+        self.var_tt = ttk.Combobox(form_card, values=["Belum TT", "TT1", "TT2", "TT3", "TT4", "TT5 (Lengkap)"], width=16, state="readonly", font=self.f(10))
+        self.var_tt.grid(row=10, column=3, sticky="w", padx=5, ipady=2)
+
+        self.lbl_kontrol_next = tk.Label(
+            form_card, text="🔔 Jadwal Kontrol Berikutnya: -",
+            font=self.f(10, "bold"), bg=self.PINK_ACCENT, fg=self.PINK_DARK, padx=12, pady=8
+        )
+        self.lbl_kontrol_next.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(12, 12))
+
+        tk.Label(
+            form_card,
+            text="⚠️ Klik tombol di bawah ini setelah mengisi seluruh data pemeriksaan untuk melihat hasil analisis & menyimpannya!",
+            font=self.f(9, "bold"),
+            bg="#FFF3E0",
+            fg="#BF360C",
+            padx=12,
+            pady=6
+        ).grid(row=12, column=0, columnspan=4, sticky="ew", pady=(4, 10))
+
+        btn_row = tk.Frame(form_card, bg=self.BG_CARD)
+        btn_row.grid(row=13, column=0, columnspan=4, pady=(2, 5))
+
+        tk.Button(
+            btn_row,
+            text="🔍 Analisis Kondisi & Simpan ke Rekam Medis",
+            font=self.f(10, "bold"),
+            bg=self.PINK_PRIMARY,
+            fg="white",
+            activebackground=self.PINK_HOVER,
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            command=self.simpan_hasil_skrining
+        ).pack(ipady=8, ipadx=24)
+
+        result_card = tk.Frame(
+            scrollable_frame, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=25, pady=20
+        )
+        result_card.pack(fill="x", pady=(0, 20))
+
+        tk.Label(
+            result_card, text="📊 Hasil Analisis Skrining Bunda",
+            font=self.f(12, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK
+        ).pack(anchor="w", pady=(0, 12))
+
+        bmi_box = tk.Frame(result_card, bg=self.PINK_ACCENT, padx=14, pady=12)
+        bmi_box.pack(fill="x", pady=(0, 12))
+        self.lbl_bmi_hasil = tk.Label(bmi_box, text="BMI: - | Kategori: -", font=self.f(10, "bold"),
+                                      bg=self.PINK_ACCENT, fg=self.PINK_DARK)
+        self.lbl_bmi_hasil.pack(anchor="w")
+        self.lbl_bmi_rekom = tk.Label(bmi_box, text="Rekomendasi BB Ideal: -", font=self.f(9),
+                                      bg=self.PINK_ACCENT, fg=self.TEXT_DARK, justify="left")
+        self.lbl_bmi_rekom.pack(anchor="w", pady=(4, 0))
+
+        tk.Label(result_card, text="Status Risiko Kehamilan:", font=self.f(10, "bold"),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w")
+
+        self.lbl_status_risiko = tk.Label(
+            result_card,
+            text="BELUM DIANALISIS (Silakan isi data di atas lalu klik Analisis Kondisi & Simpan ke Rekam Medis)",
+            font=self.f(10, "bold"), bg="#F5F5F5", fg=self.TEXT_MUTED, padx=14, pady=10
+        )
+        self.lbl_status_risiko.pack(fill="x", pady=(4, 14))
+
+        tk.Label(result_card, text="Detail Evaluasi & Saran Medis:", font=self.f(10, "bold"),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK).pack(anchor="w")
+
+        evaluasi_bottom_row = tk.Frame(result_card, bg="#FFF8FA", padx=14, pady=12)
+        evaluasi_bottom_row.pack(fill="x", pady=(4, 0))
+
+        self.txt_analisis = tk.Text(
+            evaluasi_bottom_row, height=9, font=self.f(10), bg="#FFF8FA",
+            fg=self.TEXT_DARK, relief="flat", wrap="word", padx=4, pady=4
+        )
+        self.txt_analisis.pack(side="left", fill="both", expand=True)
+        self.txt_analisis.insert(
+            "1.0",
+            "Hasil evaluasi klinis dan rekomendasi tindakan akan muncul di sini setelah mengisi data dan menekan tombol 'Analisis Kondisi & Simpan ke Rekam Medis'."
+        )
+
+        self.lbl_foto_dokter_skrining = tk.Label(
+            evaluasi_bottom_row, bg="#FFF8FA", borderwidth=0, highlightthickness=0
+        )
+        self.lbl_foto_dokter_skrining.pack(side="right", anchor="se", padx=(14, 0))
+
+    def jalankan_analisis_skrining(self):
+        if (not self.var_tb.get().strip() or not self.var_bb.get().strip() or
+                not self.var_tensi.get().strip() or
+                not self.var_goldar.get() or not self.var_jenis_hamil.get() or
+                not self.var_gravida.get().strip() or not self.var_para.get().strip() or
+                not self.var_abortus.get().strip() or self.date_kontrol_lalu.is_empty() or
+                not self.var_tt.get()):
+            messagebox.showwarning("Data Belum Lengkap", "Harap lengkapi seluruh kolom Data Pemeriksaan & Riwayat Obstetri terlebih dahulu!")
+            return None
+
+        tensi_raw = self.var_tensi.get().strip()
+        if "/" not in tensi_raw:
+            messagebox.showerror("Format Tensi Salah", "Masukkan Tensi dalam format Sistol/Diastol, contoh: 120/80")
+            return None
+
+        try:
+            bagian_tensi = tensi_raw.split("/")
+            sistol = int(bagian_tensi[0].strip())
+            diastol = int(bagian_tensi[1].strip())
+            tb = float(self.var_tb.get())
+            bb = float(self.var_bb.get())
+            gravida = int(self.var_gravida.get())
+            para = int(self.var_para.get())
+            abortus = int(self.var_abortus.get())
+        except (ValueError, IndexError):
+            messagebox.showerror("Input Tidak Valid", "Pastikan Tinggi Badan, Berat Badan, Tensi (cth 120/80), dan G-P-A berupa angka valid.")
+            return None
+
+        try:
+            tgl_lalu = self.date_kontrol_lalu.get_datetime()
+        except ValueError as e:
+            messagebox.showerror("Tanggal Kontrol Tidak Valid", str(e))
+            return None
+
+        bmi, kat_bmi, rekom_bb = self.data.analisis_bmi(tb, bb)
+        self.lbl_bmi_hasil.config(text=f"BMI Bunda: {bmi} kg/m²  ({kat_bmi})")
+        self.lbl_bmi_rekom.config(text=rekom_bb)
+
+        gejala_aktif = [g for g, v in self.gejala_vars.items() if v.get()]
+        data_eval = {
+            "sistol": sistol,
+            "diastol": diastol,
+            "keguguran": abortus,
+            "jenis_hamil": self.var_jenis_hamil.get(),
+            "gejala": gejala_aktif
+        }
+        status, warna, catatan, saran = self.data.analisis_risiko(data_eval)
+        bg_badge = "#FFEBEE" if "TINGGI" in status else ("#FFF3E0" if "WASPADA" in status else "#E8F5E9")
+        self.lbl_status_risiko.config(text=status, fg=warna, bg=bg_badge)
+
+        # Tampilkan foto dokter bahagia / sedih ukuran besar & tajam di pojok kanan bawah
+        nama_foto_dokter = "dokter_sedih" if ("TINGGI" in status or "WASPADA" in status) else "dokter_bahagia"
+        foto_dokter = self.muat_foto_dokter(nama_foto_dokter, ukuran=(160, 160))
+        if foto_dokter:
+            self.lbl_foto_dokter_skrining.config(image=foto_dokter, bg="#FFF8FA")
+
+        interval_hari = 14 if (self.data.usia_minggu >= 28 or "TINGGI" in status) else 28
+        tgl_next = (tgl_lalu + timedelta(days=interval_hari)).strftime("%d-%m-%Y")
+        self.lbl_kontrol_next.config(
+            text=f"🔔 Jadwal Kontrol Berikutnya: {tgl_next} (Setiap {interval_hari // 7} minggu sekali)"
+        )
+
+        self.txt_analisis.delete("1.0", tk.END)
+        self.txt_analisis.insert(tk.END, "• Temuan Klinis:\n")
+        for c in catatan:
+            self.txt_analisis.insert(tk.END, f"  - {c}\n")
+        self.txt_analisis.insert(tk.END, f"\n• Rekomendasi Tindakan:\n  {saran}\n")
+        self.txt_analisis.insert(tk.END, f"\n• Status Imunisasi TT: {self.var_tt.get()}")
+
+        hasil_dict = {
+            "Tanggal": datetime.now().strftime("%d-%m-%Y %H:%M"),
+            "Nama Ibu": self.data.nama_ibu,
+            "Usia (Minggu)": f"{self.data.usia_minggu} mgg",
+            "BB (kg)": f"{bb} kg",
+            "BMI": f"{bmi} ({kat_bmi})",
+            "Tensi": f"{sistol}/{diastol} mmHg",
+            "Gol. Darah": self.var_goldar.get(),
+            "G-P-A": f"G{gravida}P{para}A{abortus}",
+            "Jenis Hamil": self.var_jenis_hamil.get(),
+            "Keluhan": ", ".join(gejala_aktif) if gejala_aktif else "Tidak ada keluhan",
+            "Status Risiko": status,
+            "Imunisasi TT": self.var_tt.get(),
+            "Kontrol Berikutnya": tgl_next,
+            "Kick Count": f"{self.data.kick_count_hari_ini} gerakan",
+            "Saran": saran,
+            "RekomBB": rekom_bb
+        }
+        self.data.hasil_skrining_terakhir = hasil_dict
+        return hasil_dict
+
+    def simpan_hasil_skrining(self):
+        hasil = self.jalankan_analisis_skrining()
+        if not hasil:
+            return
+        record_csv = {k: v for k, v in hasil.items() if k not in ("Saran", "RekomBB")}
+        self.data.tambah_riwayat(record_csv)
+        messagebox.showinfo(
+            "Analisis Selesai & Tersimpan",
+            "Hasil skrining berhasil dianalisis dan disimpan ke Rekam Medis & Health Receipt!"
+        )
+
+    def pilih_foto_buah(self, kode_buah, nama_buah): # HELPER FOTO & ILUSTRASI BUAH PADA KICK COUNTER
+        if not HAS_PIL:
+            messagebox.showwarning(
+                "Library Pillow Belum Terpasang",
+                "Untuk memasukkan foto (.jpg/.png), silakan instal Pillow terlebih dahulu:\n\n"
+                "Buka terminal/CMD lalu ketik:\npip install pillow"
+            )
+            return
+
+        filepath = filedialog.askopenfilename(
+            title=f"Pilih Foto {nama_buah}",
+            filetypes=[("File Gambar", "*.png *.jpg *.jpeg *.webp")]
+        )
+        if not filepath:
+            return
+
+        try:
+            ext = os.path.splitext(filepath)[1].lower()
+            tujuan = os.path.join(APP_DIR, f"{kode_buah}{ext}")
+            if os.path.abspath(filepath) != os.path.abspath(tujuan):
+                shutil.copy2(filepath, tujuan)
+            self.data.custom_foto_buah[kode_buah] = tujuan
+            self.render_halaman_kick_counter()
+        except Exception as e:
+            messagebox.showerror("Gagal Memuat Foto", f"Terjadi kesalahan saat memuat foto:\n{e}")
+
+    def gambar_ilustrasi_buah(self, parent, kode_buah):
+        ukuran_px = 180
+        kandidat_file = []
+        if kode_buah in self.data.custom_foto_buah:
+            kandidat_file.append(self.data.custom_foto_buah[kode_buah])
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            kandidat_file.append(os.path.join(APP_DIR, f"{kode_buah}{ext}"))
+
+        for path_foto in kandidat_file:
+            if os.path.exists(path_foto) and HAS_PIL:
+                try:
+                    img = Image.open(path_foto).convert("RGBA")
+                    img.thumbnail((ukuran_px, ukuran_px), Image.LANCZOS)
+                    img = hapus_background_putih(img)
+                    kanvas_gambar = Image.new("RGBA", (ukuran_px, ukuran_px), (255, 255, 255, 0))
+                    posisi = ((ukuran_px - img.width) // 2, (ukuran_px - img.height) // 2)
+                    kanvas_gambar.alpha_composite(img, posisi)
+                    self.foto_buah_ref = ImageTk.PhotoImage(kanvas_gambar)
+                    lbl_foto = tk.Label(
+                        parent, image=self.foto_buah_ref, bg=self.PINK_ACCENT,
+                        borderwidth=0, highlightthickness=0
+                    )
+                    return lbl_foto
+                except Exception:
+                    pass
+
+        cvs = tk.Canvas(parent, width=110, height=90, bg=self.PINK_ACCENT, highlightthickness=0)
+
+        if kode_buah == "raspberry":
+            cvs.create_polygon(42, 20, 55, 8, 68, 20, fill="#43A047", outline="#2E7D32")
+            posisi = [
+                (45, 28), (65, 28),
+                (38, 42), (55, 42), (72, 42),
+                (42, 56), (68, 56),
+                (55, 68)
+            ]
+            for cx, cy in posisi:
+                cvs.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, fill="#D81B60", outline="#AD1457", width=1.5)
+                cvs.create_oval(cx - 5, cy - 5, cx - 1, cy - 1, fill="#F48FB1", outline="")
+
+        elif kode_buah == "jeruk_nipis":
+            cvs.create_oval(22, 16, 88, 80, fill="#7CB342", outline="#558B2F", width=2)
+            cvs.create_oval(32, 24, 48, 36, fill="#AED581", outline="")
+            cvs.create_polygon(55, 16, 68, 6, 76, 16, fill="#33691E", outline="")
+
+        elif kode_buah == "alpukat":
+            cvs.create_oval(30, 10, 80, 84, fill="#33691E", outline="#1B5E20", width=2)
+            cvs.create_oval(35, 15, 75, 79, fill="#C5E1A5", outline="")
+            cvs.create_oval(43, 44, 67, 68, fill="#6D4C41", outline="#4E342E", width=1.5)
+            cvs.create_oval(48, 48, 54, 54, fill="#A1887F", outline="")
+
+        elif kode_buah == "mangga":
+            cvs.create_oval(54, 6, 80, 18, fill="#43A047", outline="#2E7D32")
+            cvs.create_oval(26, 16, 84, 80, fill="#FFB300", outline="#EF6C00", width=2)
+            cvs.create_oval(32, 22, 65, 56, fill="#FF7043", outline="")
+            cvs.create_oval(38, 26, 50, 36, fill="#FFE082", outline="")
+
+        elif kode_buah == "jagung":
+            cvs.create_oval(38, 10, 72, 80, fill="#FDD835", outline="#FBC02D", width=2)
+            for y in range(22, 66, 11):
+                cvs.create_line(43, y, 67, y, fill="#F57F17", width=1)
+            cvs.create_line(50, 16, 50, 70, fill="#F57F17", width=1)
+            cvs.create_line(60, 16, 60, 70, fill="#F57F17", width=1)
+            cvs.create_polygon(36, 38, 25, 82, 55, 82, fill="#66BB6A", outline="#388E3C")
+            cvs.create_polygon(74, 38, 85, 82, 55, 82, fill="#43A047", outline="#2E7D32")
+
+        elif kode_buah == "pepaya":
+            cvs.create_oval(28, 10, 82, 82, fill="#FB8C00", outline="#E65100", width=2)
+            cvs.create_oval(38, 20, 72, 72, fill="#FF5722", outline="")
+            for bx, by in [(52, 34), (58, 40), (50, 46), (57, 52), (53, 58)]:
+                cvs.create_oval(bx - 2.5, by - 2.5, bx + 2.5, by + 2.5, fill="#212121", outline="")
+
+        else:
+            cvs.create_oval(18, 14, 92, 80, fill="#2E7D32", outline="#1B5E20", width=2)
+            cvs.create_arc(28, 16, 44, 78, start=90, extent=180, style="arc", outline="#A5D6A7", width=4)
+            cvs.create_arc(48, 15, 62, 79, start=90, extent=180, style="arc", outline="#A5D6A7", width=4)
+            cvs.create_arc(66, 16, 82, 78, start=270, extent=180, style="arc", outline="#A5D6A7", width=4)
+
+        return cvs
+
+    def render_halaman_kick_counter(self): #HALAMAN 2: KICK COUNTER & PERKEMBANGAN JANIN
+        tk.Label(
+            self.content_area,
+            text="👣 Kick Counter & Perkembangan Si Kecil",
+            font=self.f(16, "bold"), bg=self.BG_MAIN, fg=self.PINK_DARK
+        ).pack(anchor="w", pady=(0, 12))
+
+        wrap = tk.Frame(self.content_area, bg=self.BG_MAIN)
+        wrap.pack(fill="both", expand=True)
+        wrap.columnconfigure(0, weight=2)
+        wrap.columnconfigure(1, weight=3)
+        wrap.rowconfigure(0, weight=1)
+
+        kick_card = tk.Frame(
+            wrap, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=20, pady=20
+        )
+        kick_card.grid(row=0, column=0, sticky="nsew", padx=(0, 15))
+
+        tk.Label(kick_card, text="Penghitung Gerakan Janin (Kick Counter)",
+                 font=self.f(12, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK).pack()
+        tk.Label(kick_card, text="Target ideal: minimal 10 gerakan dalam 2 jam.",
+                 font=self.f(9), bg=self.BG_CARD, fg=self.TEXT_MUTED).pack(pady=(2, 15))
+
+        counter_box = tk.Frame(
+            kick_card, bg=self.PINK_ACCENT, width=185, height=145,
+            highlightbackground=self.BORDER_PINK, highlightthickness=2
+        )
+        counter_box.pack(pady=10)
+        counter_box.pack_propagate(False)
+
+        self.lbl_kick_angka = tk.Label(
+            counter_box, text=str(self.data.kick_count_hari_ini),
+            font=self.f(42, "bold"), bg=self.PINK_ACCENT, fg=self.PINK_PRIMARY
+        )
+        self.lbl_kick_angka.pack(expand=True)
+        tk.Label(counter_box, text="Tendangan / Gerakan", font=self.f(9, "bold"),
+                 bg=self.PINK_ACCENT, fg=self.TEXT_DARK).pack(pady=(0, 8))
+
+        self.lbl_kick_status = tk.Label(
+            kick_card, text="Klik tombol di bawah setiap Si Kecil menendang!",
+            font=self.f(9, "bold"), bg=self.BG_CARD, fg=self.TEXT_DARK, wraplength=280
+        )
+        self.lbl_kick_status.pack(pady=10)
+
+        tk.Button(
+            kick_card, text="👣 +1 Tambah Tendangan", font=self.f(11, "bold"),
+            bg=self.PINK_PRIMARY, fg="white", activebackground=self.PINK_HOVER,
+            relief="flat", cursor="hand2", command=self.tambah_kick
+        ).pack(fill="x", pady=6, ipady=8)
+
+        sub_btn = tk.Frame(kick_card, bg=self.BG_CARD)
+        sub_btn.pack(fill="x", pady=4)
+        tk.Button(
+            sub_btn, text="Reset Hitungan", font=self.f(9, "bold"),
+            bg=self.PINK_ACCENT, fg=self.PINK_DARK, relief="flat", cursor="hand2",
+            command=self.reset_kick
+        ).pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=6)
+
+        tk.Button(
+            sub_btn, text="Simpan Log Kick", font=self.f(9, "bold"),
+            bg=self.BG_SIDEBAR, fg=self.TEXT_DARK, relief="flat", cursor="hand2",
+            command=self.simpan_log_kick
+        ).pack(side="right", expand=True, fill="x", padx=(4, 0), ipady=6)
+
+        right_col = tk.Frame(wrap, bg=self.BG_MAIN)
+        right_col.grid(row=0, column=1, sticky="nsew")
+
+        info = self.data.get_info_janin()
+
+        buah_card = tk.Frame(
+            right_col, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=20, pady=14
+        )
+        buah_card.pack(fill="x", pady=(0, 14))
+
+        buah_inner = tk.Frame(buah_card, bg=self.PINK_ACCENT, padx=16, pady=12)
+        buah_inner.pack(fill="x")
+
+        widget_buah = self.gambar_ilustrasi_buah(buah_inner, info["kode_buah"])
+        widget_buah.pack(pady=(0, 4))
+
+        tk.Label(
+            buah_inner,
+            text=f"Usia Kehamilan {self.data.usia_minggu} Minggu — Seukuran {info['buah']}",
+            font=self.f(13, "bold"), bg=self.PINK_ACCENT, fg=self.PINK_DARK
+        ).pack()
+
+        tk.Label(
+            buah_inner,
+            text=f"Estimasi Ukuran Janin: {info['ukuran']}",
+            font=self.f(10), bg=self.PINK_ACCENT, fg=self.TEXT_DARK
+        ).pack(pady=(2, 0))
+
+        dev_card = tk.Frame(
+            right_col, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=22, pady=18
+        )
+        dev_card.pack(fill="both", expand=True)
+
+        tk.Label(dev_card, text="🌱 Tahap Perkembangan Janin Minggu Ini:",
+                 font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK).pack(anchor="w")
+        tk.Label(dev_card, text=info["tahap"], font=self.f(10),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK, wraplength=520, justify="left").pack(anchor="w", pady=(3, 12))
+
+        tk.Label(dev_card, text="🥗 Rekomendasi Nutrisi Bunda:",
+                 font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK).pack(anchor="w")
+        tk.Label(dev_card, text=info["nutrisi"], font=self.f(10),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK, wraplength=520, justify="left").pack(anchor="w", pady=(3, 12))
+
+        tk.Label(dev_card, text="🧘‍♀️ Rekomendasi Aktivitas Sesuai Kondisi Bunda:",
+                 font=self.f(10, "bold"), bg=self.BG_CARD, fg=self.PINK_DARK).pack(anchor="w")
+
+        status_risiko = self.data.hasil_skrining_terakhir.get("Status Risiko", "")
+        aktivitas_teks = info["aktivitas"]
+        if "TINGGI" in status_risiko:
+            aktivitas_teks = "⚠️ Karena hasil skrining menunjukkan RISIKO TINGGI, kurangi aktivitas fisik berat, perbanyak tirah baring (bed rest), dan segera konsultasikan ke dokter sebelum berolahraga."
+
+        tk.Label(dev_card, text=aktivitas_teks, font=self.f(10),
+                 bg=self.BG_CARD, fg=self.TEXT_DARK, wraplength=520, justify="left").pack(anchor="w", pady=(3, 0))
+
+    def tambah_kick(self):
+        self.data.kick_count_hari_ini += 1
+        self.lbl_kick_angka.config(text=str(self.data.kick_count_hari_ini))
+        if self.data.kick_count_hari_ini >= 10:
+            self.lbl_kick_status.config(
+                text="🎉 Target tercapai! Gerakan janin aktif dan sehat (≥10 gerakan).",
+                fg="#1B5E20"
+            )
+        else:
+            sisa = 10 - self.data.kick_count_hari_ini
+            self.lbl_kick_status.config(
+                text=f"Bagus Bunda! Kurang {sisa} gerakan lagi untuk mencapai target 10 gerakan.",
+                fg=self.PINK_DARK
+            )
+
+    def reset_kick(self):
+        self.data.kick_count_hari_ini = 0
+        self.lbl_kick_angka.config(text="0")
+        self.lbl_kick_status.config(text="Hitungan direset ke 0.", fg=self.TEXT_MUTED)
+
+    def simpan_log_kick(self):
+        if self.data.hasil_skrining_terakhir:
+            self.data.hasil_skrining_terakhir["Kick Count"] = f"{self.data.kick_count_hari_ini} gerakan"
+            record_csv = {k: v for k, v in self.data.hasil_skrining_terakhir.items() if k not in ("Saran", "RekomBB")}
+            record_csv["Tanggal"] = datetime.now().strftime("%d-%m-%Y %H:%M")
+            self.data.tambah_riwayat(record_csv)
+            messagebox.showinfo("Log Tersimpan", f"Catatan {self.data.kick_count_hari_ini} gerakan janin berhasil masuk ke Rekam Medis!")
+        else:
+            messagebox.showinfo("Info", "Silakan lakukan Skrining terlebih dahulu agar data medis Bunda lengkap.")
+
+    def render_halaman_receipt(self): #HALAMAN 3: HEALTH RECEIPT
+        tk.Label(
+            self.content_area,
+            text="🧾 Health Receipt — Ringkasan Kesehatan Bunda",
+            font=self.f(16, "bold"), bg=self.BG_MAIN, fg=self.PINK_DARK
+        ).pack(anchor="w", pady=(0, 10))
+
+        receipt_wrapper = tk.Frame(self.content_area, bg=self.BG_MAIN)
+        receipt_wrapper.pack(fill="both", expand=True)
+
+        receipt_card = tk.Frame(
+            receipt_wrapper, bg="#FFFDFD",
+            highlightbackground=self.BORDER_PINK, highlightthickness=2,
+            padx=22, pady=16
+        )
+        receipt_card.place(relx=0.5, rely=0.49, anchor="center", width=560, height=510)
+
+        garis_tebal = "=" * 58
+        garis_tipis = "-" * 58
+
+        tk.Label(
+            receipt_card, text="🧾 HEALTH RECEIPT — BUNDA CARE",
+            font=("Consolas", 13, "bold"), bg="#FFFDFD", fg=self.PINK_DARK
+        ).pack()
+        tk.Label(
+            receipt_card, text=garis_tebal,
+            font=("Consolas", 10), bg="#FFFDFD", fg=self.TEXT_MUTED
+        ).pack()
+
+        txt_receipt = tk.Text(
+            receipt_card, font=("Consolas", 10), bg="#FFFDFD", fg=self.TEXT_DARK,
+            relief="flat", wrap="word", padx=6, pady=6
+        )
+        txt_receipt.pack(fill="both", expand=True, pady=4)
+
+        skr = self.data.hasil_skrining_terakhir
+        isi_receipt = (
+            f"{'TANGGAL CETAK':<22}: {datetime.now().strftime('%d-%m-%Y %H:%M')}\n"
+            f"{'NAMA BUNDA':<22}: {self.data.nama_ibu}\n"
+            f"{'USIA KEHAMILAN':<22}: {self.data.usia_minggu} Minggu (HPL: {self.data.hpl})\n"
+            f"{'ANAK SEBELUMNYA':<22}: {self.data.tgl_anak_terakhir}\n"
+            f"{garis_tipis}\n"
+            f"RINGKASAN PEMERIKSAAN TERAKHIR:\n"
+            f"{'• BB & BMI':<22}: {skr.get('BB (kg)', '-')} | {skr.get('BMI', '-')}\n"
+            f"{'• Tekanan Darah':<22}: {skr.get('Tensi', '-')}\n"
+            f"{'• Gol. Darah':<22}: {skr.get('Gol. Darah', '-')}\n"
+            f"{'• Status G-P-A':<22}: {skr.get('G-P-A', '-')} ({skr.get('Jenis Hamil', '-')})\n"
+            f"{'• Imunisasi TT':<22}: {skr.get('Imunisasi TT', '-')}\n"
+            f"{'• Kick Count':<22}: {self.data.kick_count_hari_ini} gerakan\n"
+            f"{garis_tipis}\n"
+            f"KESIMPULAN KONDISI SAAT INI:\n"
+            f">> {skr.get('Status Risiko', 'Belum ada data skrining')}\n\n"
+            f"REKOMENDASI YANG HARUS DILAKUKAN:\n"
+            f"1. {skr.get('Saran', 'Silakan isi halaman Skrining & Kontrol terlebih dahulu.')}\n"
+            f"2. {skr.get('RekomBB', 'Jaga pola makan bergizi seimbang.')}\n"
+            f"3. Kontrol berikutnya: {skr.get('Kontrol Berikutnya', '-')}\n"
+            f"{garis_tebal}\n"
+            f"{'Sehat selalu Bunda & Si Kecil! 🌸':^58}"
+        )
+        txt_receipt.insert("1.0", isi_receipt)
+        txt_receipt.config(state="disabled")
+
+    def render_halaman_rekam_medis(self): #HALAMAN 4: REKAM MEDIS & EKSPOR EXCEL (.xlsx)
+        tk.Label(
+            self.content_area,
+            text="📋 Rekam Medis & Ekspor Laporan Excel",
+            font=self.f(16, "bold"), bg=self.BG_MAIN, fg=self.PINK_DARK
+        ).pack(anchor="w", pady=(0, 12))
+
+        table_card = tk.Frame(
+            self.content_area, bg=self.BG_CARD,
+            highlightbackground=self.BORDER_PINK, highlightthickness=1,
+            padx=18, pady=18
+        )
+        table_card.pack(fill="both", expand=True)
+
+        header_tbl = tk.Frame(table_card, bg=self.BG_CARD)
+        header_tbl.pack(fill="x", pady=(0, 12))
+
+        tk.Label(header_tbl, text="🗂 Tabel Riwayat Pemeriksaan Medis Bunda", font=self.f(12, "bold"),
+                 bg=self.BG_CARD, fg=self.PINK_DARK).pack(side="left")
+
+        tk.Button(
+            header_tbl, text="📥 Ekspor Excel (.xlsx)", font=self.f(9, "bold"),
+            bg="#1B5E20", fg="white", relief="flat", cursor="hand2",
+            command=self.ekspor_ke_excel
+        ).pack(side="right", ipady=5, ipadx=12)
+
+        tree_frame = tk.Frame(table_card, bg=self.BG_CARD)
+        tree_frame.pack(fill="both", expand=True)
+
+        kolom = (
+            "Tanggal", "Usia (Minggu)", "BB (kg)", "BMI", "Tensi",
+            "Gol. Darah", "G-P-A", "Status Risiko", "Imunisasi TT", "Kontrol Berikutnya", "Kick Count"
+        )
+        self.tree = ttk.Treeview(tree_frame, columns=kolom, show="headings", style="Pink.Treeview")
+
+        for col in kolom:
+            self.tree.heading(col, text=col)
+            self.tree.column(col, width=115, anchor="center")
+
+        sb_y = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        sb_x = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb_y.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+
+        for item in self.data.riwayat_medis:
+            row_vals = [item.get(c, "-") for c in kolom]
+            self.tree.insert("", tk.END, values=row_vals)
+
+    def ekspor_ke_excel(self):
+        if not self.data.riwayat_medis:
+            messagebox.showwarning("Data Kosong", "Belum ada data rekam medis untuk diekspor.")
+            return
+        if not HAS_OPENPYXL:
+            messagebox.showwarning(
+                "Modul openpyxl Belum Terpasang",
+                "Library 'openpyxl' belum terinstal di Python Anda.\nSilakan jalankan 'pip install openpyxl' di terminal."
+            )
+            return
+
+        filepath = filedialog.asksaveasfilename(
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+            initialfile=f"Rekam_Medis_{self.data.nama_ibu}.xlsx"
+        )
+        if not filepath:
+            return
+        try:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Rekam Medis Bunda"
+
+            headers = list(self.data.riwayat_medis[0].keys())
+            ws.append(headers)
+            for row in self.data.riwayat_medis:
+                ws.append([row.get(h, "-") for h in headers])
+
+            wb.save(filepath)
+            messagebox.showinfo("Berhasil", f"Laporan Excel (.xlsx) berhasil disimpan ke:\n{filepath}")
+        except Exception as e:
+            messagebox.showerror("Error Ekspor", f"Terjadi kesalahan: {e}")
+
+    def muat_foto_artikel(self, topik, ukuran=(105, 105)): #HELPER GAMBAR ARTIKEL
+        if topik in self.cache_foto_artikel:
+            return self.cache_foto_artikel[topik]
+
+        if not HAS_PIL:
+            return None
+
+        nama_file = self.MAP_FOTO_ARTIKEL.get(topik, "")
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            path_foto = os.path.join(APP_DIR, f"{nama_file}{ext}")
+            if os.path.exists(path_foto):
+                try:
+                    img = Image.open(path_foto).convert("RGBA")
+                    img.thumbnail((250, 250), Image.LANCZOS)
+                    img = hapus_background_putih(img)
+
+                    bbox = img.getbbox()
+                    if bbox:
+                        img = img.crop(bbox)
+
+                    img.thumbnail(ukuran, Image.LANCZOS)
+                    foto_tk = ImageTk.PhotoImage(img)
+                    self.cache_foto_artikel[topik] = foto_tk
+                    return foto_tk
+                except Exception:
+                    pass
+        return None
+
+    def render_halaman_artikel(self): #HALAMAN 5: ARTIKEL INTERAKTIF
+        tk.Label(
+            self.content_area,
+            text="📰 Artikel",
+            font=self.f(16, "bold"), bg=self.BG_MAIN, fg=self.PINK_DARK
+        ).pack(anchor="w", pady=(0, 4))
+
+        tk.Label(
+            self.content_area,
+            text="Klik pada salah satu kartu artikel di bawah untuk membaca isi artikel secara lengkap.",
+            font=self.f(10), bg=self.BG_MAIN, fg=self.TEXT_MUTED
+        ).pack(anchor="w", pady=(0, 12))
+
+        scroll_outer = tk.Frame(self.content_area, bg=self.BG_MAIN)
+        scroll_outer.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(scroll_outer, bg=self.BG_MAIN, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_outer, orient="vertical", command=canvas.yview)
+        artikel_container = tk.Frame(canvas, bg=self.BG_MAIN)
+
+        artikel_container.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        win_id = canvas.create_window((0, 0), window=artikel_container, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        def _on_mousewheel_art(event):
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind_all("<MouseWheel>", _on_mousewheel_art)
+
+        for topik in self.data.topik_favorit:
+            daftar = self.data.BANK_ARTIKEL.get(topik, [])
+            foto_artikel = self.muat_foto_artikel(topik, ukuran=(105, 105))
+
+            for judul, ringkasan, isi_lengkap in daftar:
+                card = tk.Frame(
+                    artikel_container, bg=self.BG_CARD,
+                    highlightbackground=self.BORDER_PINK, highlightthickness=1,
+                    padx=18, pady=14, cursor="hand2"
+                )
+                card.pack(fill="x", pady=(0, 12))
+
+                if foto_artikel:
+                    box_img = tk.Frame(card, bg=self.BG_CARD, width=105, height=105)
+                    box_img.pack(side="left", padx=(0, 16))
+                    box_img.pack_propagate(False)
+
+                    lbl_img = tk.Label(box_img, image=foto_artikel, bg=self.BG_CARD, cursor="hand2")
+                    lbl_img.pack(expand=True)
+                    lbl_img.bind("<Button-1>", lambda e, t=topik, j=judul, i=isi_lengkap: self.buka_popup_artikel(t, j, i))
+
+                konten_kanan = tk.Frame(card, bg=self.BG_CARD)
+                konten_kanan.pack(side="left", fill="both", expand=True)
+
+                top_row = tk.Frame(konten_kanan, bg=self.BG_CARD)
+                top_row.pack(fill="x")
+
+                badge = tk.Label(
+                    top_row, text=f"🏷 {topik}", font=self.f(8, "bold"),
+                    bg=self.PINK_ACCENT, fg=self.PINK_DARK, padx=8, pady=2
+                )
+                badge.pack(side="left")
+
+                btn_baca = tk.Button(
+                    top_row, text="Baca Selengkapnya ➔", font=self.f(8, "bold"),
+                    bg=self.PINK_PRIMARY, fg="white", relief="flat", cursor="hand2",
+                    padx=10, pady=2,
+                    command=lambda t=topik, j=judul, i=isi_lengkap: self.buka_popup_artikel(t, j, i)
+                )
+                btn_baca.pack(side="right")
+
+                lbl_judul = tk.Label(
+                    konten_kanan, text=judul, font=self.f(12, "bold"),
+                    bg=self.BG_CARD, fg=self.TEXT_DARK, wraplength=680, justify="left", cursor="hand2"
+                )
+                lbl_judul.pack(anchor="w", pady=(8, 4))
+
+                lbl_ringkas = tk.Label(
+                    konten_kanan, text=ringkasan, font=self.f(10),
+                    bg=self.BG_CARD, fg=self.TEXT_MUTED, wraplength=680, justify="left", cursor="hand2"
+                )
+                lbl_ringkas.pack(anchor="w")
+
+                for w in (card, konten_kanan, lbl_judul, lbl_ringkas):
+                    w.bind("<Button-1>", lambda e, t=topik, j=judul, i=isi_lengkap: self.buka_popup_artikel(t, j, i))
+
+    def buka_popup_artikel(self, topik, judul, isi_lengkap):
+        popup = tk.Toplevel(self.root)
+        popup.title(f"Baca Artikel — {judul}")
+        popup.geometry("720x540")
+        popup.configure(bg=self.BG_CARD)
+        popup.grab_set()
+
+        header_pop = tk.Frame(popup, bg=self.PINK_PRIMARY, padx=20, pady=14)
+        header_pop.pack(fill="x")
+        tk.Label(
+            header_pop, text=f"Topik: {topik}", font=self.f(9, "bold"),
+            bg=self.PINK_PRIMARY, fg="#FFE4EC"
+        ).pack(anchor="w")
+        tk.Label(
+            header_pop, text=judul, font=self.f(13, "bold"),
+            bg=self.PINK_PRIMARY, fg="white", wraplength=660, justify="left"
+        ).pack(anchor="w", pady=(3, 0))
+
+        body_frame = tk.Frame(popup, bg=self.BG_CARD, padx=24, pady=18)
+        body_frame.pack(fill="both", expand=True)
+
+        txt_artikel = tk.Text(
+            body_frame, font=self.f(10), bg="#FFF9FB", fg=self.TEXT_DARK,
+            relief="flat", wrap="word", padx=15, pady=15, spacing2=4
+        )
+        txt_artikel.pack(fill="both", expand=True)
+        txt_artikel.insert("1.0", isi_lengkap)
+        txt_artikel.config(state="disabled")
+
+        tk.Button(
+            popup, text="Tutup Artikel", font=self.f(10, "bold"),
+            bg=self.PINK_PRIMARY, fg="white", relief="flat", cursor="hand2",
+            command=popup.destroy
+        ).pack(pady=(0, 16), ipadx=20, ipady=6)
+
+if __name__ == "__main__": 
+    import tkinter.font
+    root = tk.Tk()
+    app = BundaCareApp(root)
+    root.mainloop()
